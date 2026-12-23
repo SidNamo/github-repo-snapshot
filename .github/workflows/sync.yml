@@ -1,0 +1,373 @@
+name: Hourly Repository Backup
+
+on:
+  # 매시간 자동 백업하려면 아래 두 줄의 주석을 해제합니다.
+  # schedule:
+  #   - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: repository-backup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    outputs:
+      run_attempt: ${{ steps.cleanup.outputs.run_attempt }}
+
+    steps:
+      - name: Delete previous completed workflow runs
+        id: cleanup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'echo "::error::Cleanup failed at line $LINENO (exit $?)"' ERR
+
+          api="repos/$GITHUB_REPOSITORY/actions"
+          current=$(gh api "$api/runs/$GITHUB_RUN_ID")
+          workflow_id=$(jq -er '.workflow_id | numbers' <<< "$current")
+          run_number=$(jq -er '.run_number | numbers' <<< "$current")
+          created_at=$(jq -er '.created_at | strings | select(length > 0)' <<< "$current")
+          repo_id=$(jq -er '.repository.id | numbers' <<< "$current")
+
+          eligible='select(.id != $id and .workflow_id == $workflow and
+            .repository.id == $repo and .status == "completed" and
+            .run_number < $number and .created_at <= $created)'
+
+          select_targets() {
+            jq -c --argjson id "$GITHUB_RUN_ID" --argjson workflow "$workflow_id" \
+              --argjson repo "$repo_id" --argjson number "$run_number" \
+              --arg created "$created_at" "$1 | $eligible | .id"
+          }
+
+          list_targets() {
+            local pages
+            pages=$(gh api --paginate --slurp "$api/workflows/$workflow_id/runs?per_page=100") || return 1
+            jq -e 'length > 0 and all(.[]; (.workflow_runs | type) == "array") and
+              ([.[].workflow_runs[].id] | unique | length) == .[0].total_count' \
+              <<< "$pages" >/dev/null || {
+                echo "::error::Incomplete or changed workflow run listing" >&2
+                return 1
+              }
+            select_targets '.[].workflow_runs[]' <<< "$pages" | jq -s 'unique'
+          }
+
+          targets=$(list_targets)
+          total=$(jq 'length' <<< "$targets")
+          success=0
+          failed=0
+          skipped=0
+          echo "Cleanup targets: $total"
+          echo "Target run IDs: $targets"
+
+          for id in $(jq -r '.[]' <<< "$targets"); do
+            if ! candidate=$(gh api "$api/runs/$id"); then
+              echo "::error::Unable to recheck run $id"
+              ((++failed))
+              continue
+            fi
+            if ! confirmed=$(select_targets '.' <<< "$candidate"); then
+              echo "::error::Unable to validate run $id"
+              ((++failed))
+              continue
+            fi
+            if [[ "$confirmed" != "$id" ]]; then
+              echo "Protected run $id: no longer eligible"
+              ((++skipped))
+              continue
+            fi
+            if gh api --method DELETE "$api/runs/$id"; then
+              echo "Deleted run $id and associated artifacts"
+              ((++success))
+            else
+              echo "::error::Failed to delete run $id"
+              ((++failed))
+            fi
+          done
+
+          echo "Targets: $total; Deleted: $success; Failed: $failed; Protected: $skipped"
+          # 삭제 직후에는 실행 목록 API에 삭제된 실행이 잠시 남을 수 있어 재확인한다.
+          remaining='[]'
+          remaining_count=-1
+          for attempt in {1..12}; do
+            if remaining=$(list_targets); then
+              remaining_count=$(jq 'length' <<< "$remaining")
+              echo "Remaining eligible runs: $remaining_count (check $attempt)"
+              if ((remaining_count == 0 || failed > 0)); then
+                break
+              fi
+            else
+              remaining_count=-1
+            fi
+            if ((attempt < 12)); then
+              sleep 5
+            fi
+          done
+          if ((remaining_count < 0)); then
+            echo "::error::Unable to verify remaining workflow runs"
+            exit 1
+          fi
+          if ((failed > 0 || remaining_count > 0)); then
+            echo "::error::Cleanup incomplete. Remaining IDs: $remaining"
+            exit 1
+          fi
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  backup:
+    needs: cleanup
+    if: ${{ needs.cleanup.result == 'success' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      MAX_BACKUPS: "10"
+
+    steps:
+      - name: Require cleanup in this run attempt
+        env:
+          CLEANUP_RUN_ATTEMPT: ${{ needs.cleanup.outputs.run_attempt }}
+        shell: bash
+        run: |
+          if [[ "$CLEANUP_RUN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
+            echo "::error::Cleanup did not complete in this run attempt. Use Re-run all jobs or start a new workflow run."
+            exit 1
+          fi
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          echo "Before cleanup:"
+          df -h /
+
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/powershell
+
+          echo "After cleanup:"
+          df -h /
+          
+      - uses: actions/checkout@v4
+
+      - name: Backup repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          success=0
+          failed=0
+          skipped=0
+          failed_repos=()
+
+          mkdir -p fork-repositories
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mark_failed() {
+            local repo="$1" reason="$2"
+            echo "::warning::FAILED: $repo ($reason)"
+            failed_repos+=("$repo | $reason")
+            ((++failed))
+          }
+
+          sync_repo() {
+            local repo="$1"
+            local owner="${repo%%/*}"
+            local name="${repo#*/}"
+            local base="fork-repositories/$owner/$name"
+            local url="https://github.com/$repo.git"
+            local sha latest tmp stamp snapshot previous_commit remote_sha new_commit repo_size
+            local -a old
+
+            echo "::group::Backup $repo"
+            echo "Checking: $repo"
+
+            sha=$(git ls-remote "$url" HEAD 2>/dev/null | awk '{print $1}') || sha=""
+
+            if [[ ! "$sha" =~ ^[0-9a-f]{40,64}$ ]]; then
+              repo_size=$(gh api "repos/$repo" --jq '.size' 2>/dev/null) || repo_size=""
+              if [[ "$repo_size" == "0" ]]; then
+                echo "SKIPPED: Empty repository: $repo"
+                ((++skipped))
+              else
+                mark_failed "$repo" "Unable to read HEAD"
+              fi
+              echo "::endgroup::"
+              return 0
+            fi
+
+            mkdir -p "$base"
+            latest=$(find "$base" -mindepth 1 -maxdepth 1 \
+              -type d -name '*-*' -printf '%f\n' | sort | tail -n 1)
+
+            if [[ "${latest##*-}" == "$sha" ]]; then
+              echo "SKIPPED: Commit unchanged"
+              ((++skipped))
+              echo "::endgroup::"
+              return 0
+            fi
+
+            tmp=$(mktemp -d "$base/.tmp.XXXXXX")
+
+            if ! git clone --quiet --depth 1 --single-branch \
+              "$url" "$tmp/source"; then
+              mark_failed "$repo" "Clone failed"
+              rm -rf "$tmp"
+              echo "::endgroup::"
+              return 0
+            fi
+
+            sha=$(git -C "$tmp/source" rev-parse HEAD)
+            stamp=$(date -u +%Y%m%dT%H%M%SZ)
+            snapshot="$base/$stamp-$sha"
+
+            if ! mkdir -p "$snapshot" ||
+               ! mv "$tmp/source" "$snapshot/백업"; then
+              mark_failed "$repo" "Move failed"
+              rm -rf "$snapshot" "$tmp"
+              echo "::endgroup::"
+              return 0
+            fi
+
+            rm -rf "$snapshot/백업/.git" "$tmp"
+
+            mapfile -t old < <(
+              find "$base" -mindepth 1 -maxdepth 1 \
+                -type d -name '*-*' -printf '%f\n' |
+                sort -r | tail -n +"$((MAX_BACKUPS + 1))"
+            )
+            for entry in "${old[@]}"; do
+              rm -rf -- "$base/$entry"
+            done
+
+            previous_commit=$(git rev-parse HEAD)
+            if ! git add -A -- "$base"; then
+              reason="Git add failed"
+            elif git diff --cached --quiet; then
+              echo "SKIPPED: No file changes"
+              ((++skipped))
+              echo "::endgroup::"
+              return 0
+            elif git commit --quiet -m "Backup $repo $stamp"; then
+              new_commit=$(git rev-parse HEAD)
+              echo "Pushing: $repo"
+              if git push --quiet origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+                echo "SUCCESS: $repo ($sha)"
+                ((++success))
+                echo "::endgroup::"
+                return 0
+              fi
+              remote_sha=$(git ls-remote origin "refs/heads/$GITHUB_REF_NAME" |
+                awk '{print $1}') || remote_sha=""
+              if [[ "$remote_sha" == "$new_commit" ]]; then
+                echo "SUCCESS: $repo (push was accepted despite client error)"
+                ((++success))
+                echo "::endgroup::"
+                return 0
+              fi
+              reason="Git push failed"
+            else
+              reason="Git commit failed"
+            fi
+
+            mark_failed "$repo" "$reason"
+            git reset --hard "$previous_commit" >/dev/null
+            git clean -fd -- "$base" >/dev/null
+            echo "::endgroup::"
+          }
+
+          while IFS= read -r entry || [[ -n "$entry" ]]; do
+            entry="${entry%$'\r'}"
+            entry="${entry%%#*}"
+            entry="$(echo "$entry" | xargs)"
+            [[ -z "$entry" ]] && continue
+
+            if [[ "$entry" == */* ]]; then
+              repos="$entry"
+            else
+              echo "Discovering repositories: $entry"
+              account_type=$(gh api "users/$entry" \
+                --jq '.type' 2>/dev/null) || account_type=""
+
+              if [[ "$account_type" == "Organization" ]]; then
+                endpoint="orgs/$entry/repos?per_page=100&type=public"
+              elif [[ "$account_type" == "User" ]]; then
+                endpoint="users/$entry/repos?per_page=100&type=owner"
+              else
+                mark_failed "$entry" "Account not found or inaccessible"
+                continue
+              fi
+
+              if ! repos=$(gh api --paginate "$endpoint" \
+                --jq '.[].full_name'); then
+                mark_failed "$entry" "Repository listing failed"
+                continue
+              fi
+            fi
+
+            while IFS= read -r repo; do
+              [[ -z "$repo" ]] && continue
+              if [[ "$repo" == "$GITHUB_REPOSITORY" ]]; then
+                ((++skipped))
+                continue
+              fi
+              sync_repo "$repo"
+            done <<< "$repos"
+          done < repos.txt
+
+          # 이번 실행에서 실패한 저장소 목록을 루트 파일로 갱신
+          if ((${#failed_repos[@]} > 0)); then
+            printf '%s\n' "${failed_repos[@]}" > failed-repositories.txt
+          else
+            : > failed-repositories.txt
+          fi
+
+          {
+            echo "## Repository Backup Results"
+            echo "| Result | Count |"
+            echo "|---|---:|"
+            echo "| Created | $success |"
+            echo "| Skipped | $skipped |"
+            echo "| Failed | $failed |"
+            echo "| Maximum backups | $MAX_BACKUPS |"
+            echo ""
+            echo "### Failed Repositories"
+            if ((${#failed_repos[@]} > 0)); then
+              for item in "${failed_repos[@]}"; do
+                echo "- $item"
+              done
+            else
+              echo "None"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          git add -- failed-repositories.txt
+          if ! git diff --cached --quiet; then
+            git commit --quiet -m "Update failed repository list" || {
+              echo "::error::Failed to commit failed-repositories.txt"
+              exit 1
+            }
+            git push --quiet origin "HEAD:refs/heads/$GITHUB_REF_NAME" || {
+              echo "::error::Failed to push failed-repositories.txt"
+              exit 1
+            }
+          fi
+
+          echo "Created: $success"
+          echo "Skipped: $skipped"
+          echo "Failed: $failed"
+          printf '%s\n' "${failed_repos[@]}" | sed '/^$/d'
